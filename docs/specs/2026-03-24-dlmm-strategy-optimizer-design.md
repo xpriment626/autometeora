@@ -8,6 +8,12 @@ An autonomous research system that iterates on concentrated liquidity provisioni
 
 **Core metric:** `Net PnL % = (total_fees - total_IL - total_rebalance_costs) / initial_capital`
 
+## Prerequisites (before implementation)
+
+1. Replace `autometeora/pyproject.toml` with DLMM-specific dependencies (see Component 5 → Dependencies)
+2. Create `autometeora/strat/` directory with `__init__.py`, starter `indicators.py`, `signals.py`, `config.yaml`
+3. Run data pipeline once to populate `~/.cache/autometeora/`
+
 ## Workspace Structure
 
 ```
@@ -128,6 +134,8 @@ def compute(candle_history: pd.DataFrame, config: dict) -> dict:
     config: parsed config.yaml contents
     Returns: flat dict of indicator name → float value
              e.g. {"vol_fast": 0.023, "rsi": 45.2, "bb_width": 0.018, ...}
+    Keys are opaque to the simulator — it passes the dict through to signals.py
+    without inspection. Only signals.py consumes indicator keys.
     """
 ```
 
@@ -180,16 +188,34 @@ Where:
 
 At position entry, we record the token amounts (x_entry, y_entry) and the entry price. As price moves through bins:
 - Price moves up → bins below active are 100% token Y (USDC), bins above are 100% token X (SOL)
-- Active bin contains a mix proportional to where price sits within the bin
+- Active bin contains a mix: for a bin spanning price range [p_lower, p_upper] at current price p, the X (SOL) fraction = `(p_upper - p) / (p_upper - p_lower)` and Y (USDC) fraction = `(p - p_lower) / (p_upper - p_lower)`
 - When price exits the position range entirely, all tokens convert to one side (max IL scenario)
 
-The simulator tracks token composition per bin based on the strategy_type distribution weights. IL is realized on each rebalance (when the position is closed and reopened at new bins). Unrealized IL is tracked continuously for reporting.
+The simulator tracks token composition per bin based on the strategy_type distribution weights (Spot = uniform, Curve = gaussian, BidAsk = inverse gaussian). IL is realized on each rebalance (when the position is closed and reopened at new bins). Unrealized IL is tracked continuously for reporting.
 
 ### Signal semantics
 
-- **`"hold"`**: no action taken. All other signal fields are ignored. Simulator keeps current position as-is.
+**Required fields per action type:**
+
+| Field | `"hold"` | `"withdraw"` | `"rebalance"` |
+|---|---|---|---|
+| `action` | required | required | required |
+| `strategy_type` | ignored | ignored | required |
+| `min_bin_id` | ignored | ignored | required |
+| `max_bin_id` | ignored | ignored | required |
+| `amount_x_pct` | ignored | ignored | required |
+| `amount_y_pct` | ignored | ignored | required |
+| `removal_bps` | ignored | ignored | required (0 if entering from idle) |
+| `claim_fees` | ignored | required | required |
+| `slippage` | ignored | ignored | required |
+
+- **`"hold"`**: no action taken. Simulator keeps current position as-is. Only `action` field is read.
 - **`"withdraw"`**: remove all liquidity, claim fees, go to idle. Strategy can re-enter on a subsequent candle by emitting `"rebalance"` from idle state. This is NOT terminal — it's a risk management tool (e.g., go to sidelines during extreme volatility).
-- **`"rebalance"`**: full rebalance sequence: (1) remove `removal_bps` of current position, (2) claim fees if `claim_fees=true`, (3) add new position with specified parameters. If no current position exists (idle or first entry), skip steps 1-2.
+- **`"rebalance"`**: full rebalance sequence: (1) remove `removal_bps` of current position, (2) claim fees if `claim_fees=true`, (3) add new position with specified parameters. If no current position exists (idle or first entry), `removal_bps` should be 0 and steps 1-2 are skipped.
+
+### Simulation initial state
+
+The simulation begins in **idle state** (`current_position["active"] = False`, all capital in `idle_x`/`idle_y`). The strategy must emit a `"rebalance"` signal to enter its first position. This mirrors the production executor's warm-up behavior.
 
 ### Error handling
 
@@ -207,7 +233,7 @@ Agent cannot modify the simulator engine — only the strategy that produces sig
 
 ## Component 3: Strategy Files (`autometeora/strat/`) — Agent-Editable
 
-Three files the research agent iterates on.
+Python package with three editable files plus `__init__.py`. The evaluator imports via `import strat.indicators` and `import strat.signals`, so `strat/__init__.py` must exist (can be empty).
 
 ### `indicators.py`
 
@@ -391,7 +417,7 @@ Autonomous agent instructions, same pattern as original autoresearch.
 4. Run `evaluate.py`, extract `net_pnl_pct`
 5. If improved → keep (advance branch)
 6. If equal/worse → discard (`git reset`)
-7. Log to `results.tsv` (header: `commit\tnet_pnl_pct\trebalance_count\tsharpe_ratio\tstatus\tdescription`)
+7. Log to `results.tsv` (header: `commit\tnet_pnl_pct\ttotal_il_pct\trebalance_count\tsharpe_ratio\tmax_drawdown_pct\tstatus\tdescription`)
 8. Repeat
 
 ### Agent can explore
