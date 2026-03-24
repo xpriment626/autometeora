@@ -16,7 +16,7 @@ ar-dlmm/                          # plain workspace, not a git repo
 ├── autometeora/                   # git repo → user's GitHub (upstream: karpathy/autoresearch)
 │   ├── data/                      # data pipeline (locked)
 │   ├── simulator/                 # backtesting engine (locked)
-│   ├── strategy/                  # agent-editable strategy files
+│   ├── strat/                     # agent-editable strategy files
 │   ├── evaluate.py                # scoring function (locked)
 │   ├── program.md                 # agent instructions (locked)
 │   └── [original autoresearch files preserved]
@@ -38,7 +38,7 @@ Two independent git repos. `autometeora/` is the research project (Python). `str
 │  └──────────┘    └──────▲───────┘    └──────────────────┘   │
 │                         │                                    │
 │                  ┌──────┴───────┐                            │
-│                  │   Strategy   │ ◀── agent edits these      │
+│                  │   Strat      │ ◀── agent edits these      │
 │                  │   Files      │     files each experiment  │
 │                  └──────────────┘                            │
 │                                                             │
@@ -90,7 +90,11 @@ API caps at 100 datapoints per request. For 5m candles that's ~8 hours per reque
 
 `fee_share = position_value / pool_tvl * total_fees_in_bucket`
 
-This assumes uniform liquidity distribution across the pool. Underestimates when liquidity is concentrated away from your bins, but directionally correct for a first pass. TVL comes from the pool config snapshot.
+This assumes uniform liquidity distribution across the pool. Underestimates when liquidity is concentrated away from your bins, but directionally correct for a first pass.
+
+**Known limitation:** Using a single TVL snapshot means the fee share estimate reflects current TVL levels, not historical. TVL can vary significantly over the 8-month backtest period. This introduces systematic bias — the absolute PnL numbers are unreliable, but the research loop only needs **relative** comparisons between strategies (keep/discard), which remains valid since all experiments use the same TVL assumption.
+
+**Future improvement:** Derive rough historical TVL from the volume/fee data: `volume ≈ fees / fee_rate`, then estimate TVL from volume turnover ratios.
 
 ### Locked
 
@@ -106,20 +110,90 @@ Backtesting engine that replays historical data through the strategy and tracks 
 
 ```
 for each 5m candle in historical data:
-    1. Feed candle + rolling indicator history to strategy
-    2. Strategy returns a signal (or hold)
-    3. Simulator executes signal against simulated pool state
-    4. Track: position bins, liquidity deployed, fees accrued, IL
-    5. At end: compute Net PnL
+    1. Build candle_history (DataFrame of all candles up to current)
+    2. Call indicators.compute(candle_history, config) → indicator_values dict
+    3. Call signals.evaluate(indicator_values, current_position, pool_config) → Signal
+    4. If signal.action != "hold": execute signal against simulated pool state
+    5. Track: position bins, liquidity deployed, fees accrued, IL
+    6. At end: compute Net PnL
 ```
+
+### Data flow interfaces
+
+**Simulator → indicators.py:**
+```python
+def compute(candle_history: pd.DataFrame, config: dict) -> dict:
+    """
+    candle_history columns: timestamp, open, high, low, close, volume, fees, protocol_fees
+    config: parsed config.yaml contents
+    Returns: flat dict of indicator name → float value
+             e.g. {"vol_fast": 0.023, "rsi": 45.2, "bb_width": 0.018, ...}
+    """
+```
+
+**Indicators → signals.py:**
+```python
+def evaluate(indicators: dict, current_position: dict, pool_config: dict) -> Signal:
+    """
+    indicators: output of indicators.compute()
+    current_position: {
+        "active": bool,           # whether a position is currently open
+        "min_bin_id": int,        # current position lower bound (0 if no position)
+        "max_bin_id": int,        # current position upper bound (0 if no position)
+        "strategy_type": str,     # "spot" | "curve" | "bid_ask" | None
+        "token_x_amount": float,  # current SOL in position
+        "token_y_amount": float,  # current USDC in position
+        "unclaimed_fees_x": float,
+        "unclaimed_fees_y": float,
+        "entry_price": float,     # price when position was opened
+        "unrealized_il": float,   # current IL estimate
+        "idle_x": float,          # SOL not deployed (available capital)
+        "idle_y": float,          # USDC not deployed (available capital)
+    }
+    pool_config: {"bin_step": 1, "base_fee_pct": 0.01, "pool_tvl": float, ...}
+    """
+```
+
+### Initial capital
+
+Simulation starts with a configurable capital amount, default: 10,000 USDC equivalent (split 50/50 SOL/USDC at starting price). This is defined in the evaluator, not editable by the agent. The fee share approximation and rebalance costs scale proportionally.
 
 ### Simulated pool state
 
-- **Active bin:** derived from candle close price + bin_step formula: `price = (1 + bin_step/10000) ^ bin_id`
+- **Active bin:** derived from candle close price via `bin_id = log(price) / log(1 + bin_step/10000)`
+- **Bin ID ↔ price conversion:** `price = (1 + bin_step/10000) ^ bin_id`. For SOL-USDC with bin_step=1 and SOL at ~$130, active bin ≈ 94,000.
 - **Position tracking:** which bins, how much liquidity per bin, strategy type (spot/curve/bid_ask)
 - **Fee accrual:** when price passes through your bins, earn `(position_value / pool_tvl) * fees_in_bucket`
-- **IL calculation:** difference between hold value and position value at each rebalance
-- **Rebalance cost:** simulated swap fee + configurable slippage estimate
+- **Rebalance cost:** simulated swap fee (pool's base_fee_pct applied to swapped amounts) + configurable slippage estimate (default: 0.05%)
+
+### IL calculation
+
+Impermanent loss for DLMM discrete bins, computed at each rebalance and at simulation end:
+
+```
+IL = hold_value - position_value
+
+Where:
+  hold_value = initial_x * current_price + initial_y
+  position_value = current_x * current_price + current_y
+```
+
+At position entry, we record the token amounts (x_entry, y_entry) and the entry price. As price moves through bins:
+- Price moves up → bins below active are 100% token Y (USDC), bins above are 100% token X (SOL)
+- Active bin contains a mix proportional to where price sits within the bin
+- When price exits the position range entirely, all tokens convert to one side (max IL scenario)
+
+The simulator tracks token composition per bin based on the strategy_type distribution weights. IL is realized on each rebalance (when the position is closed and reopened at new bins). Unrealized IL is tracked continuously for reporting.
+
+### Signal semantics
+
+- **`"hold"`**: no action taken. All other signal fields are ignored. Simulator keeps current position as-is.
+- **`"withdraw"`**: remove all liquidity, claim fees, go to idle. Strategy can re-enter on a subsequent candle by emitting `"rebalance"` from idle state. This is NOT terminal — it's a risk management tool (e.g., go to sidelines during extreme volatility).
+- **`"rebalance"`**: full rebalance sequence: (1) remove `removal_bps` of current position, (2) claim fees if `claim_fees=true`, (3) add new position with specified parameters. If no current position exists (idle or first entry), skip steps 1-2.
+
+### Error handling
+
+If a strategy emits an invalid signal (e.g., `min_bin_id > max_bin_id`, bin width > 70, negative amounts), the evaluator treats it as a crash: logs the error, assigns `net_pnl_pct: 0.0` and `status: crash`. The agent reads the error from `run.log` and fixes the strategy, same as original autoresearch handles training crashes.
 
 ### Deterministic
 
@@ -131,7 +205,7 @@ Agent cannot modify the simulator engine — only the strategy that produces sig
 
 ---
 
-## Component 3: Strategy Files (`autometeora/strategy/`) — Agent-Editable
+## Component 3: Strategy Files (`autometeora/strat/`) — Agent-Editable
 
 Three files the research agent iterates on.
 
@@ -227,17 +301,36 @@ position:
   capital_deploy_pct: 0.95
 ```
 
-Agent can: change any parameter values. Cannot add new keys (signal interface is fixed).
+Agent can: change any parameter values AND add new keys (e.g., new lookback windows for newly added indicators). The config structure is fully editable.
 
 ### Locked
 
-The signal interface shape. The simulator expects specific output fields. Agent changes how signals are computed, not what fields they contain.
+The signal interface shape (output of `signals.py`). The simulator expects specific output fields. Agent changes how signals are computed, not what fields they contain. `config.yaml` structure is NOT locked — the agent needs freedom to add config for new indicators.
 
 ---
 
 ## Component 4: Evaluator (`autometeora/evaluate.py`) — Locked
 
 Orchestrates the simulation and outputs a single score. Equivalent to the original autoresearch's `val_bpb`.
+
+### Orchestration
+
+```python
+# evaluate.py pseudocode
+1. Load cached market data from ~/.cache/autometeora/ (Parquet → DataFrame)
+2. Load pool config from ~/.cache/autometeora/pool_config.json
+3. Import strat.indicators and strat.signals (agent-editable modules)
+4. Parse strat/config.yaml
+5. Initialize simulator with pool_config, initial_capital=10000 USDC equiv
+6. For each 5m candle in historical data:
+   a. indicator_values = strat.indicators.compute(candle_history, config)
+   b. signal = strat.signals.evaluate(indicator_values, current_position, pool_config)
+   c. simulator.execute(signal)  # updates position state, tracks fees/IL
+7. Compute final metrics from simulator state
+8. Print metrics to stdout
+```
+
+If any step raises an exception (import error, invalid signal, computation error), the evaluator catches it, prints the traceback to stderr, and outputs `net_pnl_pct: 0.000000` with `status: crash`.
 
 ### Execution
 
@@ -298,7 +391,7 @@ Autonomous agent instructions, same pattern as original autoresearch.
 4. Run `evaluate.py`, extract `net_pnl_pct`
 5. If improved → keep (advance branch)
 6. If equal/worse → discard (`git reset`)
-7. Log to `results.tsv`: commit hash, net_pnl_pct, rebalance_count, sharpe_ratio, status, description
+7. Log to `results.tsv` (header: `commit\tnet_pnl_pct\trebalance_count\tsharpe_ratio\tstatus\tdescription`)
 8. Repeat
 
 ### Agent can explore
@@ -326,7 +419,11 @@ Autonomous agent instructions, same pattern as original autoresearch.
 
 ### Compute
 
-Runpod CPU instance for persistent uptime (research loop runs overnight, user's laptop may sleep). GPU instance available if agent explores ML-based approaches but not required for indicator-based strategies. Instances are spun up/down as needed — no always-on requirement.
+Runpod CPU instance for persistent uptime — the research loop runs overnight and the user's laptop may sleep. Instances are spun up/down as needed — no always-on requirement. GPU instance available if agent explores ML-based approaches but not required for indicator-based strategies.
+
+### Dependencies
+
+The existing `pyproject.toml` (from autoresearch LLM training) is not applicable. The DLMM project needs a new `pyproject.toml` with: `pandas`, `numpy`, `pyarrow`, `requests`, `pyyaml`, `matplotlib` (for analysis). No CUDA/torch/training dependencies unless the agent explicitly adds ML approaches later (at which point it would need a GPU instance).
 
 ---
 
@@ -381,7 +478,7 @@ On `dlmm stop` or SIGTERM: removes liquidity, claims fees, leaves funds in the e
 ### Key design decisions
 
 - **Keypair** stored locally, loaded via env var or keyfile path. Never committed to git.
-- **Strategy translation:** the final optimized `indicators.py`, `signals.py`, and `config.yaml` from the research loop are manually ported to TypeScript in the executor. Manual step for v1.
+- **Strategy translation:** the final optimized `indicators.py`, `signals.py`, and `config.yaml` from the research loop are manually reimplemented in TypeScript in the executor. This means both the indicator computation and signal logic are rewritten in TS. For v1, exact floating-point parity between Python and TS is not required — minor differences in indicator values at threshold boundaries are accepted as a known limitation. The `config.yaml` values transfer directly.
 - **Minimal state:** current position, last candle timestamp, indicator buffer. On restart, warms up again from API. No database.
 - **Logging:** structured JSON to stdout, cloud deployment pipes to a file.
 
