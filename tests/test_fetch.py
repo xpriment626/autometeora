@@ -1,4 +1,3 @@
-import json
 from unittest.mock import patch, MagicMock
 import pytest
 from data.fetch import fetch_ohlcv_page, fetch_volume_page, fetch_pool_config

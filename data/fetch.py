@@ -15,7 +15,7 @@ def _get_with_retry(url: str, params: dict) -> dict | list:
         except (requests.RequestException, ValueError) as e:
             if attempt == MAX_RETRIES - 1:
                 raise
-            time.sleep(RETRY_DELAY * (attempt + 1))
+            time.sleep(RETRY_DELAY * (2 ** attempt))
 
 
 def fetch_ohlcv_page(
