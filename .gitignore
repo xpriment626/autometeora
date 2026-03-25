@@ -12,6 +12,8 @@ worktrees/
 results/
 queue/
 docs/
+!docs/specs/
+!docs/plans/
 
 # Agent prompt files (generated per-session by launchers)
 CLAUDE.md
