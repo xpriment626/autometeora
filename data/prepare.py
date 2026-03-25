@@ -51,17 +51,24 @@ def main():
     print(f"Backfilling volume/fees from {DATA_START} to {now}...")
     volume = backfill_paginated(fetch_volume_page, POOL_ADDR, TIMEFRAME, DATA_START, now)
 
-    # Build DataFrames
-    ohlcv_df = pd.DataFrame(ohlcv)
-    volume_df = pd.DataFrame(volume)
+    # Build DataFrames and deduplicate
+    if not ohlcv:
+        print("ERROR: No OHLCV data returned. Check pool address and API availability.", file=sys.stderr)
+        sys.exit(1)
+
+    ohlcv_df = pd.DataFrame(ohlcv).drop_duplicates(subset="timestamp", keep="last")
+    volume_df = pd.DataFrame(volume).drop_duplicates(subset="timestamp", keep="last") if volume else pd.DataFrame()
 
     # Join on timestamp
-    if "timestamp" in ohlcv_df.columns and "timestamp" in volume_df.columns:
+    if "timestamp" in ohlcv_df.columns and not volume_df.empty and "timestamp" in volume_df.columns:
         volume_cols = ["timestamp", "volume", "fees", "protocol_fees"]
         existing_vol_cols = [c for c in volume_cols if c in volume_df.columns]
         merged = ohlcv_df.merge(volume_df[existing_vol_cols], on="timestamp", how="left", suffixes=("", "_vol"))
     else:
         merged = ohlcv_df
+
+    # Sort by timestamp for sequential consumption by simulator
+    merged = merged.sort_values("timestamp").reset_index(drop=True)
 
     # Save
     save_market_data(merged, args.cache_dir)

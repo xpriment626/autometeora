@@ -7,6 +7,7 @@ RETRY_DELAY = 2
 
 
 def _get_with_retry(url: str, params: dict) -> dict | list:
+    assert MAX_RETRIES > 0, "MAX_RETRIES must be positive"
     for attempt in range(MAX_RETRIES):
         try:
             resp = requests.get(url, params=params, timeout=30)
